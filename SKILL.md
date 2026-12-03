@@ -2,23 +2,27 @@
 name: usb-fault-rescue
 display_name: U盘故障诊断与救援
 display_name_en: USB Fault Rescue
-description: Windows 下 U 盘/移动硬盘"不可写入、只读、无法识别、容量异常、文件系统损坏"故障的系统化诊断与救援流程。提供分层判定树（物理在位→块设备→卷→文件系统→控制器→厂商层）、裸盘写入的正确写法与写-回读一致性判据、以及厂商量产态（Alcor mpszfilt）这类隐蔽陷阱的识别方法。当用户提到 U 盘写不进、无法写入、只读、disk 153 报错、chkdsk 卡死、PhysicalDrive 写报错 5/121/87、exFAT 损坏、需要量产修复时使用本技能。
-description_zh: U 盘写不进、只读、无法识别的分层诊断与救援流程。核心是先定位层级再动手，避免在错误方向上反复折腾。
-description_en: A layered diagnosis and rescue workflow for USB drives that won't write, are read-only, or won't be recognized. Core principle: locate the failing layer before acting.
+description: Windows 下 U 盘/移动硬盘/TF卡"不可写入、只读、部分文件读不出、无法识别、容量异常、文件系统损坏"故障的系统化诊断与救援流程。提供分层判定树（物理在位→块设备→卷→文件系统→控制器→厂商层）、裸盘写入的正确写法与写-回读一致性判据、物理坏块 vs FAT 交叉链接的区分方法、以及厂商量产态（Alcor mpszfilt）这类隐蔽陷阱的识别方法。当用户提到 U 盘写不进、无法写入、只读、个别文件损坏、disk 153 报错、chkdsk 报交叉链接、PhysicalDrive 写报错 5/121/87、exFAT/FAT32 损坏、需要量产修复时使用本技能。
+description_zh: U 盘/TF卡写不进、只读、个别文件读不出的分层诊断与救援流程。核心是先定位层级再动手，避免在错误方向上反复折腾。
+description_en: A layered diagnosis and rescue workflow for USB drives that won't write, are read-only, or have unreadable files. Core principle: locate the failing layer before acting.
 examples_zh:
   - "帮我看看这个 U 盘为什么写不进去，提示拒绝访问"
   - "chkdsk 跑一半卡死了，disk 事件日志一直报 153 错误"
   - "U 盘能识别但是新建文件报 PermissionError，裸盘写返回 err=121"
   - "Alcor 量产过的 U 盘数据在但写不进去，怀疑是 mpszfilt 拦的"
   - "帮我排查一下移动硬盘只读的问题，chkdsk 说需要修复"
+  - "TF 卡里有几个视频打不开，chkdsk 说交叉链接，是不是坏了"
+  - "读卡器插上后 D 盘时好时坏，只有个别文件读不出来"
 examples_en:
   - "Help me figure out why this USB drive refuses writes with access denied"
   - "chkdsk hangs halfway and the disk event log keeps reporting event 153"
   - "USB drive is detected but creating files fails with PermissionError, raw disk write returns err=121"
   - "A USB drive that went through Alcor mass production has data but won't write, suspecting mpszfilt"
   - "Troubleshoot a read-only external drive that chkdsk says needs repair"
+  - "Some videos on my TF card won't open and chkdsk reports cross-linked files"
+  - "My card reader works intermittently and only a few files are unreadable"
 allowed-tools: Bash,Read,Write,Edit
-version: 1.0.0
+version: 1.1.0
 author: "zengqi2009"
 agent_created: true
 ---
@@ -319,6 +323,158 @@ Get-WinEvent -FilterHashtable @{LogName='System';Id=153} -MaxEvents 20
 
 ---
 
+## 形态二：部分文件读不出 + FAT 交叉链接（物理坏块判定）
+
+> 2026-12-03 实测补充。用户常报"D 盘不读写"，但实测往往是：
+> **写通道完全正常，只有个别文件读不出来**。不要相信口语描述，逐层实测。
+
+### 关键判据一：先用 chkdsk 只读分析，1 分钟定性
+
+```
+chkdsk X:          # 只读，不加 /f /x
+```
+
+| chkdsk 输出 | 指向 |
+|---|---|
+| 交叉链接（cross-link）+ "通过复制解决" | 逻辑层（FAT 表错乱），空间够就能修 |
+| 交叉链接 + **"磁盘空间不足，无法复制"** + "已截断文件" | 逻辑层 + 卡已满 → **空间不足是根因之一** |
+| 报具体簇号的坏簇 | 物理层 |
+| 报错但很快跑完 | 只读分析阶段 I/O 通，问题在修复阶段 |
+
+> **"磁盘空间不足"是双刃信号**：它既解释了交叉链接为何修不了，也解释了**后续格式化为何极慢**。
+
+### 关键判据二：FAT 表内容 = 物理 vs 逻辑的黄金证据
+
+读出可疑簇在 FAT 表里的值：
+
+```python
+def fat_entry(n):           # FAT32
+    per = BPS // 4
+    lba = FAT_LBA + n // per
+    off = (n % per) * 4
+    ...  # struct.unpack_from("<I", d, off)[0]
+```
+
+| FAT 里该簇的值 | 结论 |
+|---|---|
+| `0x0FFFFFF7` | **已被标记为坏块** → 主控正常做了重映射 → 可用 chkdsk/格式化修复 |
+| **连续递增的正常链**（如 `0x00098001, 0x00098002, ...`） | **主控没做坏块重映射** → 物理坏块，软件修不了 |
+
+本次实测正是后者：FAT 里这些簇是连续递增的正常文件链，物理上却读不出来。
+
+### 关键判据三：裸读（绕开文件系统）是不可替代的一步
+
+只有**绕过文件系统直接读物理扇区**才能证明"不是文件系统问题"：
+
+```python
+# 打开 \\.\PhysicalDrive1（需管理员），SetFilePointerEx 定位到 LBA*512
+d, err = read_at(h, lba)   # 512 / 4096 / 65536 三种块大小都试
+```
+
+| 裸读结果 | 结论 |
+|---|---|
+| `err=1117` (ERROR_IO_DEVICE) | **物理坏块** |
+| `err=5` | 权限/卷锁 |
+| 三种块大小全失败 | 排除对齐/参数问题 |
+
+### 关键判据四：坏区定位用二分，不用线性
+
+坏簇每次读要耗 37 秒（控制器重试），**线性扫描会超时**。用二分法：
+向左/向右指数步进找好块 → 在区间内二分收敛边界。**每侧只需 ~6 次探测。**
+
+### 坏区 → 文件映射
+
+把坏簇区间换算成文件内偏移，就能算出**每个文件丢了多少数据**：
+
+```
+文件占用簇数 = ceil(文件大小 / (簇大小))
+命中判断：文件起始簇 <= 坏区尾 且 文件尾簇 >= 坏区头
+受损偏移 = (交集起 - 文件起始簇) × 簇大小
+```
+
+### 坏区呈规律等差 = 环形写入的产物
+
+行车记录仪等设备循环录像，文件顺序写。坏区若呈等差分布（间隔 = N 个文件），
+说明是**特定写入轮次**触发的物理损坏，不是随机坏块。
+
+### 处置结论
+
+物理坏块 + 主控未重映射 = **软件层已到头**。可选：
+1. **放弃换卡**（推荐：闪存寿命已到，继续用会持续丢数据）
+2. **抢救数据**：117 个完好文件直接复制；受损文件可用 `dd` 跳过坏区抢救后续数据。
+   注意 MJPEG 视频（首字节 `00 00 01 BA` = JPEG SOI）**头部损坏可能导致整段无法解码**
+3. **降级当普通存储用**：需完整格式化让主控重建坏块表（见下方"格式化三重坑"）
+
+---
+
+## 格式化三重坑（2026-12-03 全部踩到）
+
+坏卡格式化必然极慢且曲折，以下是实测踩过的坑：
+
+### 坑 1：长时任务会被父进程超时连带杀掉
+
+`format.com` / `diskpart` 跑到一半，父进程（提权助手 `WaitForSingleObject(600000)`）
+超时 → **子进程一起死**，格式化前功尽弃。
+
+**解法**：用计划任务让格式化完全脱离父进程。
+
+```python
+subprocess.run(["schtasks.exe", "/Create", "/TN", "WB_FMT",
+                "/TR", 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<ps1>"',
+                "/SC", "ONCE", "/ST", "HH:MM", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"])
+subprocess.run(["schtasks.exe", "/Run", "/TN", "WB_FMT"])
+```
+
+### 坑 2：diskpart `clean` 后卷对象残留 → Format-Volume 找不到卷
+
+`clean` 后分区表重建了，但 Windows 侧仍挂着旧卷对象，表现为：
+
+```
+格式错误: 对应给定引用的 MSFT_Partition 找不到匹配的 MSFT_Volume
+```
+
+**解法**：移除设备节点强制重新枚举，再重建分区：
+
+```powershell
+Get-PnpDevice -InstanceId 'USBSTOR\DISK&VEN_...' | Remove-PnpDevice -Confirm:$false
+Start-Sleep 10   # 等重新枚举
+```
+
+### 坑 3：32GB 卡分区起始偏移 1MB 时被降级成 FAT16
+
+分区起始在 offset 1048576（1MB）时，Windows 自动把分区类型降级成 FAT16，
+且卷对象 `FileSystem` 为空、`Size=0`（半格式化残留态）。
+
+**解法**：用 diskpart 显式指定 `format fs=fat32`，或在 PowerShell 里用
+`Clear-Disk` → `Initialize-Disk` → `New-Partition` → `Format-Volume -Partition` 组合。
+
+### 格式化前的强制准备
+
+- **必须先备份 MBR**（`scripts/backup_mbr.py --disk N --backup`）
+- **必须先删除残留自启项**：`Start` 菜单启动文件夹、Run 键、计划任务里的量产脚本
+- **必须清理上次的厂商过滤器**：见 L5
+
+---
+
+## 遗留清理清单（每次排障结束必做）
+
+排障过程会留下大量"下次自动跑"的脚本，**不清理就是给用户埋雷**：
+
+| 遗留物 | 位置 | 清理方式 |
+|---|---|---|
+| 量产快捷方式 | `usb_fix\*.lnk` | 直接删（注意它可能指向已归档的 bat） |
+| 量产批处理 | `usb_fix\*.bat` | 删 |
+| 自启 PowerShell | 启动文件夹 `autoboot*.ps1` + `.bak` | 删（**.bak 里常藏着原始版本**） |
+| 自启脚本 + 日志 | `usb_fix\autoboot*.ps1`, `*.log` | 删 |
+| 厂商过滤器 | USB 类 `LowerFilters` | 删值 → 停服务 → `sc delete` → 删 `.sys` → **重启** |
+| 驱动文件 | `C:\Windows\system32\DRIVERS\mpszfilt.sys` | 内核占用时删不掉 → 注册开机自动清理任务 |
+| 计划任务 | `WB_USB_*` / `WB_TF_*` | `schtasks /Delete /TN <名> /F` |
+
+> **`.sys` 文件被内核占用是常态**：`sc delete` 成功（服务 Start 变 4）但文件还在。
+> 必须注册一个 **ONSTART 任务**在下次开机后删除它，否则残留会一直影响所有 USB 存储设备。
+
+---
+
 ## 量产（最后手段）
 
 只有当上述所有软件层都被排除、且**用户已明确授权**时才执行。
@@ -350,6 +506,15 @@ Get-WinEvent -FilterHashtable @{LogName='System';Id=153} -MaxEvents 20
 | 手工改注册表装厂商驱动 | 踩 REG_MULTI_SZ 类型坑 | 用厂商官方工具 |
 | 改多项而不建基线 | 无法归因 | 第 0 步先快照 |
 | 在 SYSTEM 任务里用 `utf-16-le` codec | LookupError 崩溃 | 手工 UTF-16LE 解码 |
+| **相信"不读写"的口语描述** | 误判故障范围，白修 | 逐层实测：写通道、逐文件读、chkdsk |
+| **只跑 chkdsk 就下结论** | 分不清逻辑/物理 | 追加裸读验证（绕开文件系统） |
+| **线性扫描坏块** | 每次坏读 37 秒，必然超时 | 二分法，每侧 ~6 次探测 |
+| **只看 chkdsk 的错误码** | 漏掉"磁盘空间不足"这条关键线索 | 逐行读完整输出 |
+| **格式化不脱离父进程** | 被超时连带杀，前功尽弃 | 计划任务（SYSTEM）承载 |
+| **clean 后直接 Format-Volume** | 卷对象残留 → 找不到 MSFT_Volume | 移除设备节点重新枚举 |
+| **ctypes 不声明 restype** | 64 位句柄被截断 → err=6 句柄无效 | `CreateFileW.restype = c_void_p` |
+| **残留自启脚本不清理** | 开机自动跑量产，损坏其他设备 | 见"遗留清理清单" |
+| **`.sys` 删不掉就放弃** | 残留影响所有 USB 存储设备 | 注册 ONSTART 任务开机删 |
 
 ---
 
@@ -370,14 +535,42 @@ Get-WinEvent -FilterHashtable @{LogName='System';Id=153} -MaxEvents 20
 | `scripts/probe.py` | 一键分层体检：设备在位 / 读写探测 / 写-回读一致性 / 事件日志 |
 | `scripts/backup_mbr.py` | 备份 PhysicalDrive 的 MBR（裸盘操作前必做） |
 | `scripts/fix_filelayer.py` | 类级 LowerFilters 安装/卸载 + 驱动服务状态 + Enum\Count 校验 |
+| `scripts/diag_badblocks.py` | **物理坏块判定 + 坏区→文件映射**（区分逻辑/物理坏块，只读） |
 | `references/probe_recipes.md` | 可复制的探测片段（PnP 身份、写测试、exFAT 解析、chkdsk 调用） |
 | `references/vendor_alcor_mp.md` | Alcor 量产态驱动全解 + 官方工具用法 |
+
+### 脚本速查
+
+```bash
+# 分层体检（只读，先跑这个）
+python scripts/probe.py
+
+# 物理坏块判定（需管理员）
+python scripts/diag_badblocks.py --disk 1
+python scripts/diag_badblocks.py --disk 1 --probe-lba 10022464
+
+# 裸盘操作前必做
+python scripts/backup_mbr.py --disk 1 --backup
+
+# 厂商过滤层
+python scripts/fix_filelayer.py --status
+```
+
+> `diag_badblocks.py` 需要管理员权限才能打开 `\\.\PhysicalDriveN`。非管理员会明确报
+> "需要管理员权限"而不是静默失败。坏簇每次读耗 ~37 秒，脚本对已知坏点用二分法收敛边界。
 
 ## 收尾清单
 
 故障排除后必须做：
 - [ ] 归档并删除 `usb_fix` 下的临时脚本与日志
-- [ ] 移除遗留计划任务（`WB_USB_*` 系列）
+- [ ] 移除遗留计划任务（`WB_USB_*` / `WB_TF_*` 系列）
 - [ ] 清理设备上的测试残留文件（`_wbtest*`、`_strike.bin` 等）
 - [ ] 若执行过量产且不再需要：摘 LowerFilters → 删服务 → 删 `.sys` → 重启
+- [ ] **删除启动文件夹里的自启脚本**（`autoboot*.ps1` **连同 `.bak`**——.bak 里常藏原始版本）
+- [ ] **删除量产快捷方式与批处理**（`*.lnk` / `*.bat` / `mp_run.bat`）
+- [ ] 核对 Run 键与启动文件夹，确保没有指向 usb_fix 的自启项
+- [ ] **`.sys` 删不掉时注册 ONSTART 开机清理任务**（内核占用是常态）
 - [ ] 更新诊断报告，记录**最终根因**（不要只记过程）
+
+> 详见上方「遗留清理清单」章节。这张表是上两次排障踩坑后补全的——**遗留的自启脚本
+> 会开机自动执行，可能损坏用户其他 USB 存储设备**，比不修更危险。
