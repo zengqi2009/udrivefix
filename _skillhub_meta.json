@@ -1,0 +1,11 @@
+{
+  "name": "U盘故障诊断与救援",
+  "display_name": "U盘故障诊断与救援",
+  "display_name_en": "USB Fault Rescue",
+  "description_zh": "U 盘写不进、只读、无法识别的分层诊断与救援流程。核心是先定位层级再动手，避免在错误方向上反复折腾。",
+  "description_en": "A layered diagnosis and rescue workflow for USB drives that won't write, are read-only, or won't be recognized. Core principle: locate the failing layer before acting.",
+  "version": "1.2.0",
+  "source": "local",
+  "iconSource": "letter:auto",
+  "userModified": true
+}
